@@ -73,6 +73,38 @@ function loadInitialState() {
 }
 
 let state = loadInitialState();
+const FAB_POSITION_KEY = 'daily-ledger-pwa:fab-position:v1';
+const DEFAULT_FAB_POSITION = Object.freeze({ xRatio: 1, yRatio: 0.66 });
+const FAB_DRAG_THRESHOLD = 6;
+let fabDrag = null;
+let suppressFabClickUntil = 0;
+let fabPreference = loadFabPosition();
+
+function loadFabPosition() {
+  try {
+    const raw = localStorage.getItem(FAB_POSITION_KEY);
+    if (!raw) return { ...DEFAULT_FAB_POSITION };
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.xRatio !== 'number' || typeof parsed?.yRatio !== 'number'
+      || parsed.xRatio < 0 || parsed.xRatio > 1 || parsed.yRatio < 0 || parsed.yRatio > 1) {
+      return { ...DEFAULT_FAB_POSITION };
+    }
+    return { xRatio: parsed.xRatio, yRatio: parsed.yRatio };
+  } catch {
+    return { ...DEFAULT_FAB_POSITION };
+  }
+}
+
+function saveFabPosition(position) {
+  try {
+    localStorage.setItem(FAB_POSITION_KEY, JSON.stringify(position));
+    fabPreference = { ...position };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 let categoryDrag = null;
 let expenseGesture = null;
 let suppressExpenseClickUntil = 0;
@@ -186,6 +218,51 @@ function restoreInputViewport(event) {
     inputFocusSnapshot = null;
   }, 70);
 }
+function visibleViewport() {
+  const viewport = window.visualViewport;
+  return {
+    left: viewport?.offsetLeft || 0,
+    top: viewport?.offsetTop || 0,
+    width: viewport?.width || window.innerWidth,
+    height: viewport?.height || window.innerHeight,
+  };
+}
+
+function getFabBounds(element = document.getElementById('global-fab')) {
+  const viewport = visibleViewport();
+  const width = element?.offsetWidth || 118;
+  const height = element?.offsetHeight || 54;
+  const margin = 12;
+  const navReserve = 92;
+  const minX = viewport.left + margin;
+  const maxX = Math.max(minX, viewport.left + viewport.width - width - margin);
+  const minY = viewport.top + 12;
+  const maxY = Math.max(minY, viewport.top + viewport.height - navReserve - height);
+  return { minX, maxX, minY, maxY, viewport, width, height };
+}
+
+function applyFabPosition(x, y) {
+  const element = document.getElementById('global-fab');
+  if (!element) return;
+  element.style.left = `${Math.round(x)}px`;
+  element.style.top = `${Math.round(y)}px`;
+}
+
+function positionFabFromPreference() {
+  const element = document.getElementById('global-fab');
+  if (!element || fabDrag) return;
+  const bounds = getFabBounds(element);
+  const x = bounds.minX + fabPreference.xRatio * (bounds.maxX - bounds.minX);
+  const y = bounds.minY + fabPreference.yRatio * (bounds.maxY - bounds.minY);
+  applyFabPosition(x, y);
+}
+
+function renderGlobalFab() {
+  if (ui.searchOpen || ui.sheet) return '';
+  return `<button type="button" id="global-fab" class="fab global-fab" data-global-fab data-action="add-expense" aria-label="记一笔，按住可拖动调整位置">
+    <span class="fab-plus">${icon('plus')}</span><span class="fab-label">记一笔</span><span class="fab-grip">${icon('grip')}</span>
+  </button>`;
+}
 function bottomNav() {
   const items = [
     { tab: 'ledger', label: '账目', icon: 'list' },
@@ -271,7 +348,6 @@ function renderLedger() {
         </div>`}
     </section>
     <div class="fab-space"></div>
-    <button type="button" class="fab" data-action="add-expense" aria-label="记一笔">${icon('plus')}<span>记一笔</span></button>
   </div>`;
 }
 
@@ -693,11 +769,12 @@ function render() {
   if (ui.selectedMonth > currentMonthString()) ui.selectedMonth = currentMonthString();
   appRoot.innerHTML = ui.searchOpen
     ? renderSearchPage()
-    : `<div class="app-frame">${renderActiveTab()}${bottomNav()}</div>${renderSheet()}`;
+    : `<div class="app-frame">${renderActiveTab()}${bottomNav()}${renderGlobalFab()}</div>${renderSheet()}`;
   if (ui.searchOpen) appRoot.insertAdjacentHTML('beforeend', renderSheet());
   document.body.classList.toggle('has-sheet', Boolean(ui.sheet));
   document.body.classList.toggle('is-search-open', ui.searchOpen);
   requestAnimationFrame(() => {
+    positionFabFromPreference();
     if (!ui.sheet) return;
     const target = appRoot.querySelector('.bottom-sheet [autofocus]') || appRoot.querySelector('.bottom-sheet input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"])');
     if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
@@ -1019,9 +1096,18 @@ function finishCategoryDrag(event, cancelled = false) {
 function setExpenseRowOffset(row, offset, animate = true) {
   if (!row) return;
   const wrapper = row.closest('.expense-swipe-row');
+  if (!wrapper) return;
   row.style.transition = animate ? 'transform .2s cubic-bezier(.2,.75,.25,1)' : 'none';
   row.style.transform = `translateX(${offset}px)`;
-  wrapper?.classList.toggle('is-open', offset <= -EXPENSE_SWIPE_THRESHOLD);
+  const open = offset <= -EXPENSE_SWIPE_THRESHOLD;
+  wrapper.classList.toggle('is-open', open);
+  if (Math.abs(offset) > 1) {
+    wrapper.classList.add('is-swiping');
+  } else if (!open) {
+    window.setTimeout(() => {
+      if (!wrapper.classList.contains('is-open')) wrapper.classList.remove('is-swiping');
+    }, animate ? 220 : 0);
+  }
 }
 
 function closeOpenExpenseSwipe(exceptId = '') {
@@ -1105,6 +1191,58 @@ function finishExpenseGesture(event, cancelled = false) {
     setExpenseRowOffset(gesture.row, 0, true);
     suppressExpenseClickUntil = Date.now() + 280;
   }
+}
+function beginFabDrag(event, element) {
+  if (fabDrag || (event.pointerType === 'mouse' && event.button !== 0)) return;
+  const rect = element.getBoundingClientRect();
+  fabDrag = {
+    pointerId: event.pointerId,
+    element,
+    startX: event.clientX,
+    startY: event.clientY,
+    offsetX: event.clientX - rect.left,
+    offsetY: event.clientY - rect.top,
+    moved: false,
+  };
+  try { element.setPointerCapture(event.pointerId); } catch { /* Ignore unsupported pointer capture. */ }
+}
+
+function moveFabDrag(event) {
+  if (!fabDrag || event.pointerId !== fabDrag.pointerId) return;
+  const dx = event.clientX - fabDrag.startX;
+  const dy = event.clientY - fabDrag.startY;
+  if (!fabDrag.moved && Math.hypot(dx, dy) < FAB_DRAG_THRESHOLD) return;
+  if (!fabDrag.moved) {
+    fabDrag.moved = true;
+    fabDrag.element.classList.add('is-dragging');
+    closeOpenExpenseSwipe();
+  }
+  if (event.cancelable) event.preventDefault();
+  const bounds = getFabBounds(fabDrag.element);
+  const x = Math.max(bounds.minX, Math.min(bounds.maxX, event.clientX - fabDrag.offsetX));
+  const y = Math.max(bounds.minY, Math.min(bounds.maxY, event.clientY - fabDrag.offsetY));
+  applyFabPosition(x, y);
+}
+
+function finishFabDrag(event, cancelled = false) {
+  if (!fabDrag || event.pointerId !== fabDrag.pointerId) return;
+  const drag = fabDrag;
+  fabDrag = null;
+  try { drag.element.releasePointerCapture(event.pointerId); } catch { /* Ignore unsupported pointer capture. */ }
+  drag.element.classList.remove('is-dragging');
+  if (!drag.moved) return;
+  suppressFabClickUntil = Date.now() + 350;
+  if (cancelled) {
+    positionFabFromPreference();
+    return;
+  }
+  const bounds = getFabBounds(drag.element);
+  const left = Number.parseFloat(drag.element.style.left) || drag.element.getBoundingClientRect().left;
+  const top = Number.parseFloat(drag.element.style.top) || drag.element.getBoundingClientRect().top;
+  const xRatio = bounds.maxX > bounds.minX ? Math.max(0, Math.min(1, (left - bounds.minX) / (bounds.maxX - bounds.minX))) : 0;
+  const yRatio = bounds.maxY > bounds.minY ? Math.max(0, Math.min(1, (top - bounds.minY) / (bounds.maxY - bounds.minY))) : 0;
+  if (saveFabPosition({ xRatio, yRatio })) showToast('已记住记账按钮的位置', 'info', 2400);
+  else showToast('按钮已移动，但浏览器未能记住这个位置', 'error', 3600);
 }
 function clearKeywordOnly() {
   ui.search.keyword = '';
@@ -1396,13 +1534,19 @@ function handleAction(target) {
 document.addEventListener('focusin', captureInputFocus);
 document.addEventListener('focusout', restoreInputViewport);
 document.addEventListener('click', (event) => {
-  if (Date.now() < suppressExpenseClickUntil && event.target.closest?.('[data-expense-row]')) {
+  if ((Date.now() < suppressExpenseClickUntil && event.target.closest?.('[data-expense-row]'))
+    || (Date.now() < suppressFabClickUntil && event.target.closest?.('[data-global-fab]'))) {
     event.preventDefault();
     event.stopImmediatePropagation();
   }
 }, true);
 
 document.addEventListener('pointerdown', (event) => {
+  const fab = event.target.closest?.('[data-global-fab]');
+  if (fab) {
+    beginFabDrag(event, fab);
+    return;
+  }
   const dragHandle = event.target.closest?.('[data-drag-handle]');
   if (dragHandle) {
     beginCategoryDrag(event, dragHandle);
@@ -1417,21 +1561,27 @@ document.addEventListener('pointerdown', (event) => {
 });
 
 document.addEventListener('pointermove', (event) => {
-  if (categoryDrag) moveCategoryDrag(event);
+  if (fabDrag) moveFabDrag(event);
+  else if (categoryDrag) moveCategoryDrag(event);
   else if (expenseGesture) moveExpenseGesture(event);
 }, { passive: false });
 
 document.addEventListener('pointerup', (event) => {
-  if (categoryDrag) finishCategoryDrag(event, false);
+  if (fabDrag) finishFabDrag(event, false);
+  else if (categoryDrag) finishCategoryDrag(event, false);
   else if (expenseGesture) finishExpenseGesture(event, false);
 });
 
 document.addEventListener('pointercancel', (event) => {
-  if (categoryDrag) finishCategoryDrag(event, true);
+  if (fabDrag) finishFabDrag(event, true);
+  else if (categoryDrag) finishCategoryDrag(event, true);
   else if (expenseGesture) finishExpenseGesture(event, true);
 });
 
 window.addEventListener('scroll', () => closeOpenExpenseSwipe(), { passive: true });
+window.addEventListener('resize', () => positionFabFromPreference());
+window.visualViewport?.addEventListener('resize', () => positionFabFromPreference());
+window.visualViewport?.addEventListener('scroll', () => positionFabFromPreference());
 
 document.addEventListener('contextmenu', (event) => {
   if (event.target.closest?.('[data-expense-row]')) event.preventDefault();
@@ -1541,47 +1691,6 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
         });
       });
       document.addEventListener('click', (event) => {
-  if (Date.now() < suppressExpenseClickUntil && event.target.closest?.('[data-expense-row]')) {
-    event.preventDefault();
-    event.stopImmediatePropagation();
-  }
-}, true);
-
-document.addEventListener('pointerdown', (event) => {
-  const dragHandle = event.target.closest?.('[data-drag-handle]');
-  if (dragHandle) {
-    beginCategoryDrag(event, dragHandle);
-    return;
-  }
-  const expenseRow = event.target.closest?.('[data-expense-row]');
-  if (expenseRow) {
-    beginExpenseGesture(event, expenseRow);
-    return;
-  }
-  if (!event.target.closest?.('.expense-swipe-row')) closeOpenExpenseSwipe();
-});
-
-document.addEventListener('pointermove', (event) => {
-  if (categoryDrag) moveCategoryDrag(event);
-  else if (expenseGesture) moveExpenseGesture(event);
-}, { passive: false });
-
-document.addEventListener('pointerup', (event) => {
-  if (categoryDrag) finishCategoryDrag(event, false);
-  else if (expenseGesture) finishExpenseGesture(event, false);
-});
-
-document.addEventListener('pointercancel', (event) => {
-  if (categoryDrag) finishCategoryDrag(event, true);
-  else if (expenseGesture) finishExpenseGesture(event, true);
-});
-
-window.addEventListener('scroll', () => closeOpenExpenseSwipe(), { passive: true });
-
-document.addEventListener('contextmenu', (event) => {
-  if (event.target.closest?.('[data-expense-row]')) event.preventDefault();
-});
-document.addEventListener('click', (event) => {
         if (event.target?.closest?.('#reload-new-version')) refreshing = true;
       }, true);
       window.setTimeout(() => registration.update().catch(() => {}), 2500);
