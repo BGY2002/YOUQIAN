@@ -168,6 +168,7 @@ export function createInitialState(now = new Date()) {
     categories: DEFAULT_CATEGORIES.map((category, index) => ({
       ...category,
       isBuiltIn: true,
+      order: index,
       archivedAt: null,
       createdAt: new Date(now.getTime() + index).toISOString(),
       updatedAt: timestamp,
@@ -195,6 +196,8 @@ export function normalizeState(raw, now = new Date()) {
   const categories = [];
   const usedNames = new Set();
   const usedIds = new Set();
+  const usedOrders = new Set();
+  let nextOrder = 0;
 
   if (Array.isArray(raw.categories)) {
     for (const item of raw.categories) {
@@ -205,12 +208,20 @@ export function normalizeState(raw, now = new Date()) {
       if (usedIds.has(id)) id = makeId('cat', now);
       usedIds.add(id);
       usedNames.add(name.toLocaleLowerCase('zh-CN'));
+      let order = Number.isSafeInteger(item.order) && item.order >= 0 && !usedOrders.has(item.order) ? item.order : null;
+      if (order === null) {
+        while (usedOrders.has(nextOrder)) nextOrder += 1;
+        order = nextOrder;
+      }
+      usedOrders.add(order);
+      nextOrder = Math.max(nextOrder, order + 1);
       categories.push({
         id,
         name,
         icon: ICON_KEYS.includes(item.icon) ? item.icon : 'tag',
         color: COLOR_PALETTE.some((entry) => entry.key === item.color) ? item.color : 'slate',
         isBuiltIn: Boolean(item.isBuiltIn),
+        order,
         archivedAt: typeof item.archivedAt === 'string' ? item.archivedAt : null,
         createdAt: typeof item.createdAt === 'string' ? item.createdAt : timestamp,
         updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : timestamp,
@@ -220,7 +231,7 @@ export function normalizeState(raw, now = new Date()) {
 
   if (categories.length === 0) {
     categories.push({
-      id: 'cat_recovery', name: '其他', icon: 'tag', color: 'slate', isBuiltIn: false,
+      id: 'cat_recovery', name: '其他', icon: 'tag', color: 'slate', isBuiltIn: false, order: nextOrder,
       archivedAt: null, createdAt: timestamp, updatedAt: timestamp,
     });
   }
@@ -318,8 +329,32 @@ export function getCategoryUsageCount(state, categoryId) {
   return state.expenses.reduce((count, expense) => count + (expense.categoryId === categoryId ? 1 : 0), 0);
 }
 
+function categoryOrderCompare(a, b) {
+  return (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER)
+    || String(a.createdAt).localeCompare(String(b.createdAt));
+}
+
+export function orderedCategories(state) {
+  return [...state.categories].sort(categoryOrderCompare);
+}
+
 export function activeCategories(state) {
-  return state.categories.filter((category) => !category.archivedAt);
+  return state.categories.filter((category) => !category.archivedAt).sort(categoryOrderCompare);
+}
+
+export function reorderActiveCategories(state, orderedIds) {
+  if (!Array.isArray(orderedIds)) throw new Error('用途顺序无效');
+  const active = activeCategories(state);
+  const currentIds = active.map((category) => category.id);
+  if (orderedIds.length !== currentIds.length || new Set(orderedIds).size !== orderedIds.length || orderedIds.some((id) => !currentIds.includes(id))) {
+    throw new Error('用途顺序已发生变化，请重试');
+  }
+  const slots = active.map((category) => category.order);
+  const orderById = new Map(orderedIds.map((id, index) => [id, slots[index]]));
+  return {
+    ...state,
+    categories: state.categories.map((category) => orderById.has(category.id) ? { ...category, order: orderById.get(category.id) } : category),
+  };
 }
 
 export function sortExpensesNewest(expenses) {
@@ -530,12 +565,14 @@ export function saveCategory(state, input, now = new Date()) {
   if (!COLOR_PALETTE.some((color) => color.key === input.color)) throw new Error('请选择用途颜色');
   const active = input.active !== false;
   const timestamp = now.toISOString();
+  const maxOrder = state.categories.reduce((maximum, item) => Math.max(maximum, Number.isSafeInteger(item.order) ? item.order : -1), -1);
   const category = {
     id: existing?.id || makeId('cat', now),
     name,
     icon: input.icon,
     color: input.color,
     isBuiltIn: existing?.isBuiltIn || false,
+    order: existing?.order ?? maxOrder + 1,
     archivedAt: active ? null : (existing?.archivedAt || timestamp),
     createdAt: existing?.createdAt || timestamp,
     updatedAt: timestamp,

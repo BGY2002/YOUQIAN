@@ -4,7 +4,7 @@ import {
   isDateString, formatCurrency, formatPlainAmount, formatPercent, formatChineseDate,
   formatChineseMonth, weekdayLabel, parseAmountToCents, centsToInput, getColor,
   createInitialState, normalizeState, getCategory, getCategoryName, getCategoryUsageCount,
-  activeCategories, dailySummary, monthStats, budgetStatusForPlan, budgetPlansForMonth,
+  activeCategories, orderedCategories, reorderActiveCategories, dailySummary, monthStats, budgetStatusForPlan, budgetPlansForMonth,
   budgetPlansForDate, allBudgetPlans, monthDateRange, defaultBudgetName, saveExpense, deleteExpense,
   saveCategory, deleteCategory, saveBudgetPlan, deleteBudgetPlan, searchExpenses,
   validateSearchCriteria, buildReport,
@@ -73,6 +73,14 @@ function loadInitialState() {
 }
 
 let state = loadInitialState();
+let categoryDrag = null;
+let expenseGesture = null;
+let suppressExpenseClickUntil = 0;
+let inputFocusSnapshot = null;
+const EXPENSE_SWIPE_WIDTH = 84;
+const EXPENSE_SWIPE_THRESHOLD = 42;
+const LONG_PRESS_MS = 550;
+const LONG_PRESS_TOLERANCE = 8;
 
 function persistState(nextState, successMessage = '') {
   try {
@@ -152,6 +160,32 @@ function budgetEscalationMessage(before, after, dates) {
   return alerts.length ? `预算提醒：${alerts.join('；')}` : '';
 }
 
+function isTextEntry(element) {
+  return Boolean(element?.matches?.('input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]), textarea, select'));
+}
+
+function captureInputFocus(event) {
+  if (!isTextEntry(event.target)) return;
+  inputFocusSnapshot = {
+    element: event.target,
+    scrollY: window.scrollY,
+    scale: window.visualViewport?.scale || 1,
+  };
+}
+
+function restoreInputViewport(event) {
+  const snapshot = inputFocusSnapshot;
+  if (!snapshot || event.target !== snapshot.element) return;
+  window.setTimeout(() => {
+    const active = document.activeElement;
+    if (isTextEntry(active)) return;
+    const currentScale = window.visualViewport?.scale || 1;
+    if (snapshot.scale <= 1.01 && currentScale <= 1.01 && Math.abs(window.scrollY - snapshot.scrollY) > 2) {
+      window.scrollTo({ top: snapshot.scrollY, behavior: 'auto' });
+    }
+    inputFocusSnapshot = null;
+  }, 70);
+}
 function bottomNav() {
   const items = [
     { tab: 'ledger', label: '账目', icon: 'list' },
@@ -179,15 +213,18 @@ function renderExpenseRow(expense, options = {}) {
   const color = getColor(category?.color);
   const name = getCategoryName(state, expense.categoryId);
   const archived = category?.archivedAt;
-  return `<button type="button" class="expense-row" data-action="edit-expense" data-id="${escapeHtml(expense.id)}" aria-label="编辑${escapeHtml(name)}，${formatCurrency(expense.amountCents)}">
-    <span class="category-mark" style="--cat-color:${color.value};--cat-soft:${color.soft}">${icon(category?.icon || 'tag')}</span>
-    <span class="expense-copy">
-      <span class="expense-name">${escapeHtml(name)}${archived ? '<em class="mini-badge">已停用</em>' : ''}</span>
-      <span class="expense-note ${expense.note ? '' : 'is-empty'}">${escapeHtml(expense.note || '未填写备注')}</span>
-    </span>
-    <span class="expense-amount">−${formatCurrency(expense.amountCents)}</span>
-    ${icon('chevron-right', 'row-chevron')}
-  </button>`;
+  return `<div class="expense-swipe-row" data-expense-id="${escapeHtml(expense.id)}">
+    <button type="button" class="expense-delete-action" data-action="delete-expense" data-id="${escapeHtml(expense.id)}" aria-label="删除${escapeHtml(name)}，${formatCurrency(expense.amountCents)}">${icon('trash')}<span>删除</span></button>
+    <button type="button" class="expense-row" data-expense-row data-action="edit-expense" data-id="${escapeHtml(expense.id)}" aria-label="编辑${escapeHtml(name)}，${formatCurrency(expense.amountCents)}">
+      <span class="category-mark" style="--cat-color:${color.value};--cat-soft:${color.soft}">${icon(category?.icon || 'tag')}</span>
+      <span class="expense-copy">
+        <span class="expense-name">${escapeHtml(name)}${archived ? '<em class="mini-badge">已停用</em>' : ''}</span>
+        <span class="expense-note ${expense.note ? '' : 'is-empty'}">${escapeHtml(expense.note || '未填写备注')}</span>
+      </span>
+      <span class="expense-amount">−${formatCurrency(expense.amountCents)}</span>
+      ${icon('chevron-right', 'row-chevron')}
+    </button>
+  </div>`;
 }
 
 function renderLedger() {
@@ -334,28 +371,33 @@ function renderStats() {
   </div>`;
 }
 
-function renderCategoryList(list) {
+function renderCategoryList(list, sortable = false) {
   return list.map((category) => {
     const color = getColor(category.color);
     const used = getCategoryUsageCount(state, category.id);
-    return `<button type="button" class="category-manage-row" data-action="edit-category" data-id="${escapeHtml(category.id)}">
+    const row = `<button type="button" class="category-manage-row" data-action="edit-category" data-id="${escapeHtml(category.id)}">
       <span class="category-mark" style="--cat-color:${color.value};--cat-soft:${color.soft}">${icon(category.icon)}</span>
       <span class="category-manage-copy"><b>${escapeHtml(category.name)}</b><small>${used ? `${used} 笔账目使用` : '尚未使用'}</small></span>
       ${category.archivedAt ? '<span class="state-badge">已停用</span>' : `<span class="state-badge state-badge--active">启用中</span>`}
       ${icon('chevron-right', 'row-chevron')}
     </button>`;
+    if (!sortable) return row;
+    return `<div class="category-sort-row" data-category-id="${escapeHtml(category.id)}">
+      <button type="button" class="category-drag-handle" data-drag-handle data-id="${escapeHtml(category.id)}" aria-label="拖动调整${escapeHtml(category.name)}的顺序，或使用上下方向键" title="按住拖动，方向键微调">${icon('grip')}</button>
+      ${row}
+    </div>`;
   }).join('');
 }
 
 function renderCategories() {
-  const enabled = state.categories.filter((category) => !category.archivedAt);
-  const archived = state.categories.filter((category) => category.archivedAt);
+  const enabled = activeCategories(state);
+  const archived = orderedCategories(state).filter((category) => category.archivedAt);
   return `<div class="screen categories-screen">
     ${renderTopbar('我的分类方式', '用途管理', `<button type="button" class="primary-button primary-button--compact" data-action="add-category">${icon('plus')}新增用途</button>`)}
-    <div class="info-banner">${icon('info')}<p>改名或换样式后，历史账目会同步更新。已经用过的用途可以停用，不会丢失旧账。</p></div>
+    <div class="info-banner">${icon('info')}<p>按住左侧把手拖动，可调整记账时的用途顺序；也可以聚焦把手后使用上下方向键。改名或换样式后，历史账目会同步更新。</p></div>
     <section class="section-block">
       <div class="section-heading"><div><p class="eyebrow">ACTIVE</p><h2>启用中的用途</h2></div><span class="count-pill">${enabled.length} 个</span></div>
-      <div class="category-manage-list">${renderCategoryList(enabled)}</div>
+      <div class="category-manage-list category-sort-list">${renderCategoryList(enabled, true)}</div>
     </section>
     ${archived.length ? `<section class="section-block"><div class="section-heading"><div><p class="eyebrow">ARCHIVED</p><h2>已停用用途</h2></div><span class="count-pill">${archived.length} 个</span></div><div class="category-manage-list">${renderCategoryList(archived)}</div></section>` : ''}
     <div class="tip-card"><span>${icon('check')}</span><div><b>至少保留一个启用用途</b><p>停用用途仍会出现在统计、搜索和导出报告里。</p></div></div>
@@ -616,7 +658,7 @@ function renderSearchFilterSheet() {
     <div class="two-column-fields filter-date-fields"><label class="field"><span>开始日期</span><input name="dateFrom" type="date" value="${criteria.dateFrom}" max="${today}"></label><label class="field"><span>结束日期</span><input name="dateTo" type="date" value="${criteria.dateTo}" max="${today}"></label></div>
     <label class="field field--large"><span>最低金额</span><div class="money-input"><b>¥</b><input name="minAmount" value="${criteria.minCents !== null ? centsToInput(criteria.minCents) : ''}" placeholder="不限" inputmode="decimal" autocomplete="off"></div></label>
     <label class="field field--large"><span>最高金额</span><div class="money-input"><b>¥</b><input name="maxAmount" value="${criteria.maxCents !== null ? centsToInput(criteria.maxCents) : ''}" placeholder="不限" inputmode="decimal" autocomplete="off"></div></label>
-    <fieldset class="field-group"><legend>指定用途 <small>不勾选代表全部，可多选</small></legend><div class="filter-category-grid">${state.categories.map((category) => {
+    <fieldset class="field-group"><legend>指定用途 <small>不勾选代表全部，可多选</small></legend><div class="filter-category-grid">${orderedCategories(state).map((category) => {
       const color = getColor(category.color);
       return `<label class="filter-category-choice" style="--cat-color:${color.value};--cat-soft:${color.soft}"><input type="checkbox" name="categoryIds" value="${escapeHtml(category.id)}" ${selected.has(category.id) ? 'checked' : ''}><span>${icon(category.icon)}<b>${escapeHtml(category.name)}</b>${category.archivedAt ? '<small>已停用</small>' : ''}</span></label>`;
     }).join('')}</div></fieldset>
@@ -886,6 +928,183 @@ function applyBudgetDatePreset(preset, form) {
   form.elements.endDate.value = range.endDate;
   updateBudgetRangePreview(form);
   setFormError(form, '');
+}
+function moveCategoryWithKeyboard(categoryId, delta) {
+  const active = activeCategories(state);
+  const ids = active.map((category) => category.id);
+  const index = ids.indexOf(categoryId);
+  const target = index + delta;
+  if (index < 0 || target < 0 || target >= ids.length) return;
+  [ids[index], ids[target]] = [ids[target], ids[index]];
+  try {
+    const next = reorderActiveCategories(state, ids);
+    if (!persistState(next)) return;
+    const name = getCategoryName(state, categoryId);
+    render();
+    const handles = [...document.querySelectorAll('[data-drag-handle]')];
+    handles.find((handle) => handle.dataset.id === categoryId)?.focus({ preventScroll: false });
+    showToast(`${name}已移动到第 ${target + 1} 位`, 'info', 2200);
+  } catch (error) {
+    showToast(error.message || '用途排序失败', 'error');
+  }
+}
+
+function beginCategoryDrag(event, handle) {
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  const row = handle.closest('.category-sort-row');
+  const list = row?.closest('.category-sort-list');
+  if (!row || !list) return;
+  event.preventDefault();
+  closeOpenExpenseSwipe();
+  categoryDrag = {
+    pointerId: event.pointerId,
+    handle,
+    row,
+    list,
+    startY: event.clientY,
+    id: row.dataset.categoryId,
+    originalIds: [...list.querySelectorAll('.category-sort-row')].map((item) => item.dataset.categoryId),
+    moved: false,
+  };
+  try { handle.setPointerCapture(event.pointerId); } catch { /* Pointer capture can be unavailable in older WebViews. */ }
+  row.classList.add('is-dragging');
+  row.style.pointerEvents = 'none';
+  document.body.classList.add('is-sorting-categories');
+}
+
+function moveCategoryDrag(event) {
+  if (!categoryDrag || event.pointerId !== categoryDrag.pointerId) return;
+  event.preventDefault();
+  if (Math.abs(event.clientY - categoryDrag.startY) > 3) categoryDrag.moved = true;
+  const target = document.elementFromPoint(event.clientX, event.clientY)?.closest('.category-sort-row');
+  if (target && target !== categoryDrag.row && categoryDrag.list.contains(target)) {
+    const rect = target.getBoundingClientRect();
+    if (event.clientY < rect.top + rect.height / 2) categoryDrag.list.insertBefore(categoryDrag.row, target);
+    else categoryDrag.list.insertBefore(categoryDrag.row, target.nextSibling);
+  }
+  const edge = 58;
+  if (event.clientY < edge) window.scrollBy(0, -10);
+  else if (event.clientY > window.innerHeight - edge) window.scrollBy(0, 10);
+}
+
+function finishCategoryDrag(event, cancelled = false) {
+  if (!categoryDrag || event.pointerId !== categoryDrag.pointerId) return;
+  const drag = categoryDrag;
+  categoryDrag = null;
+  try { drag.handle.releasePointerCapture(event.pointerId); } catch { /* Ignore when capture was not acquired. */ }
+  drag.row.classList.remove('is-dragging');
+  drag.row.style.pointerEvents = '';
+  document.body.classList.remove('is-sorting-categories');
+  if (cancelled) {
+    render();
+    return;
+  }
+  const orderedIds = [...drag.list.querySelectorAll('.category-sort-row')].map((item) => item.dataset.categoryId);
+  const changed = orderedIds.some((id, index) => id !== drag.originalIds[index]);
+  if (!changed) return;
+  try {
+    const next = reorderActiveCategories(state, orderedIds);
+    if (!persistState(next)) {
+      render();
+      return;
+    }
+    const index = orderedIds.indexOf(drag.id) + 1;
+    render();
+    showToast(`${getCategoryName(state, drag.id)}已移动到第 ${index} 位`, 'info', 2400);
+  } catch (error) {
+    render();
+    showToast(error.message || '用途排序保存失败', 'error');
+  }
+}
+function setExpenseRowOffset(row, offset, animate = true) {
+  if (!row) return;
+  const wrapper = row.closest('.expense-swipe-row');
+  row.style.transition = animate ? 'transform .2s cubic-bezier(.2,.75,.25,1)' : 'none';
+  row.style.transform = `translateX(${offset}px)`;
+  wrapper?.classList.toggle('is-open', offset <= -EXPENSE_SWIPE_THRESHOLD);
+}
+
+function closeOpenExpenseSwipe(exceptId = '') {
+  document.querySelectorAll('.expense-swipe-row.is-open').forEach((wrapper) => {
+    if (exceptId && wrapper.dataset.expenseId === exceptId) return;
+    setExpenseRowOffset(wrapper.querySelector('.expense-row'), 0);
+    wrapper.classList.remove('is-open');
+  });
+}
+
+function beginExpenseGesture(event, row) {
+  if (!row || expenseGesture) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  const wrapper = row.closest('.expense-swipe-row');
+  if (!wrapper) return;
+  const wasOpen = wrapper.classList.contains('is-open');
+  closeOpenExpenseSwipe(wrapper.dataset.expenseId);
+  const gesture = {
+    pointerId: event.pointerId,
+    row,
+    wrapper,
+    id: wrapper.dataset.expenseId,
+    startX: event.clientX,
+    startY: event.clientY,
+    currentX: event.clientX,
+    baseOffset: wasOpen ? -EXPENSE_SWIPE_WIDTH : 0,
+    swiping: false,
+    moved: false,
+    cancelled: false,
+    longPressFired: false,
+    timer: 0,
+  };
+  gesture.timer = window.setTimeout(() => {
+    if (expenseGesture !== gesture || gesture.moved || gesture.cancelled || gesture.longPressFired) return;
+    gesture.longPressFired = true;
+    suppressExpenseClickUntil = Date.now() + 900;
+    expenseGesture = null;
+    closeOpenExpenseSwipe();
+    if (navigator.vibrate) navigator.vibrate(12);
+    openConfirmDeleteExpense(gesture.id);
+  }, LONG_PRESS_MS);
+  expenseGesture = gesture;
+}
+
+function moveExpenseGesture(event) {
+  if (!expenseGesture || event.pointerId !== expenseGesture.pointerId) return;
+  const gesture = expenseGesture;
+  const dx = event.clientX - gesture.startX;
+  const dy = event.clientY - gesture.startY;
+  gesture.currentX = event.clientX;
+  if (Math.abs(dy) > LONG_PRESS_TOLERANCE && Math.abs(dy) > Math.abs(dx)) {
+    window.clearTimeout(gesture.timer);
+    gesture.cancelled = true;
+    return;
+  }
+  if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) {
+    window.clearTimeout(gesture.timer);
+    gesture.swiping = true;
+    gesture.moved = true;
+    if (event.cancelable) event.preventDefault();
+    const offset = Math.max(-EXPENSE_SWIPE_WIDTH - 8, Math.min(0, gesture.baseOffset + dx));
+    setExpenseRowOffset(gesture.row, offset, false);
+  }
+}
+
+function finishExpenseGesture(event, cancelled = false) {
+  if (!expenseGesture || event.pointerId !== expenseGesture.pointerId) return;
+  const gesture = expenseGesture;
+  expenseGesture = null;
+  window.clearTimeout(gesture.timer);
+  if (gesture.longPressFired) return;
+  if (cancelled || gesture.cancelled) {
+    if (gesture.swiping) setExpenseRowOffset(gesture.row, gesture.baseOffset, true);
+    return;
+  }
+  if (gesture.swiping) {
+    const finalOffset = Math.max(-EXPENSE_SWIPE_WIDTH - 8, Math.min(0, gesture.baseOffset + gesture.currentX - gesture.startX));
+    setExpenseRowOffset(gesture.row, finalOffset <= -EXPENSE_SWIPE_THRESHOLD ? -EXPENSE_SWIPE_WIDTH : 0, true);
+    suppressExpenseClickUntil = Date.now() + 280;
+  } else if (gesture.baseOffset < 0) {
+    setExpenseRowOffset(gesture.row, 0, true);
+    suppressExpenseClickUntil = Date.now() + 280;
+  }
 }
 function clearKeywordOnly() {
   ui.search.keyword = '';
@@ -1174,6 +1393,49 @@ function handleAction(target) {
   }
 }
 
+document.addEventListener('focusin', captureInputFocus);
+document.addEventListener('focusout', restoreInputViewport);
+document.addEventListener('click', (event) => {
+  if (Date.now() < suppressExpenseClickUntil && event.target.closest?.('[data-expense-row]')) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
+
+document.addEventListener('pointerdown', (event) => {
+  const dragHandle = event.target.closest?.('[data-drag-handle]');
+  if (dragHandle) {
+    beginCategoryDrag(event, dragHandle);
+    return;
+  }
+  const expenseRow = event.target.closest?.('[data-expense-row]');
+  if (expenseRow) {
+    beginExpenseGesture(event, expenseRow);
+    return;
+  }
+  if (!event.target.closest?.('.expense-swipe-row')) closeOpenExpenseSwipe();
+});
+
+document.addEventListener('pointermove', (event) => {
+  if (categoryDrag) moveCategoryDrag(event);
+  else if (expenseGesture) moveExpenseGesture(event);
+}, { passive: false });
+
+document.addEventListener('pointerup', (event) => {
+  if (categoryDrag) finishCategoryDrag(event, false);
+  else if (expenseGesture) finishExpenseGesture(event, false);
+});
+
+document.addEventListener('pointercancel', (event) => {
+  if (categoryDrag) finishCategoryDrag(event, true);
+  else if (expenseGesture) finishExpenseGesture(event, true);
+});
+
+window.addEventListener('scroll', () => closeOpenExpenseSwipe(), { passive: true });
+
+document.addEventListener('contextmenu', (event) => {
+  if (event.target.closest?.('[data-expense-row]')) event.preventDefault();
+});
 document.addEventListener('click', (event) => {
   const target = event.target.closest('[data-action]');
   if (!target || target.disabled) return;
@@ -1223,6 +1485,18 @@ document.addEventListener('input', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  const dragHandle = event.target.closest?.('[data-drag-handle]');
+  if (dragHandle && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+    event.preventDefault();
+    moveCategoryWithKeyboard(dragHandle.dataset.id, event.key === 'ArrowUp' ? -1 : 1);
+    return;
+  }
+  const expenseRow = event.target.closest?.('[data-expense-row]');
+  if (expenseRow && event.key === 'Delete') {
+    event.preventDefault();
+    openConfirmDeleteExpense(expenseRow.dataset.id);
+    return;
+  }
   if (event.key === 'Escape' && ui.sheet) { event.preventDefault(); closeSheet(); }
 });
 
@@ -1267,6 +1541,47 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
         });
       });
       document.addEventListener('click', (event) => {
+  if (Date.now() < suppressExpenseClickUntil && event.target.closest?.('[data-expense-row]')) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
+
+document.addEventListener('pointerdown', (event) => {
+  const dragHandle = event.target.closest?.('[data-drag-handle]');
+  if (dragHandle) {
+    beginCategoryDrag(event, dragHandle);
+    return;
+  }
+  const expenseRow = event.target.closest?.('[data-expense-row]');
+  if (expenseRow) {
+    beginExpenseGesture(event, expenseRow);
+    return;
+  }
+  if (!event.target.closest?.('.expense-swipe-row')) closeOpenExpenseSwipe();
+});
+
+document.addEventListener('pointermove', (event) => {
+  if (categoryDrag) moveCategoryDrag(event);
+  else if (expenseGesture) moveExpenseGesture(event);
+}, { passive: false });
+
+document.addEventListener('pointerup', (event) => {
+  if (categoryDrag) finishCategoryDrag(event, false);
+  else if (expenseGesture) finishExpenseGesture(event, false);
+});
+
+document.addEventListener('pointercancel', (event) => {
+  if (categoryDrag) finishCategoryDrag(event, true);
+  else if (expenseGesture) finishExpenseGesture(event, true);
+});
+
+window.addEventListener('scroll', () => closeOpenExpenseSwipe(), { passive: true });
+
+document.addEventListener('contextmenu', (event) => {
+  if (event.target.closest?.('[data-expense-row]')) event.preventDefault();
+});
+document.addEventListener('click', (event) => {
         if (event.target?.closest?.('#reload-new-version')) refreshing = true;
       }, true);
       window.setTimeout(() => registration.update().catch(() => {}), 2500);
